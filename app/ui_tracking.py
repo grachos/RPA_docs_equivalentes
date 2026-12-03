@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 from tkinter import messagebox, ttk
+from typing import Callable
 
 import customtkinter as ctk
 
@@ -14,7 +15,7 @@ from app import config
 from app.models import DocState, DocStatus
 from app.report import write_report
 from app.service import fmt_money
-from app.state import StateStore
+from app.state import StateStore, is_deletable
 
 ALL_CONSOLIDADOS = "Todos"
 STATUS_LABELS = {
@@ -62,8 +63,12 @@ class TrackingView:
     """One tracking table. history=False: fixed to the consolidado in progress;
     history=True: a selector over every consolidado ever loaded (accumulated)."""
 
-    def __init__(self, tab, title: str, history: bool) -> None:
+    def __init__(self, tab, title: str, history: bool, is_busy: Callable[[], bool] = lambda: False,
+                 on_deleted: Callable[[], None] = lambda: None) -> None:
         self.history = history
+        self.is_busy = is_busy        # a batch is running: no deleting
+        self.on_deleted = on_deleted  # the loaded Excel may point at deleted rows
+        self.states: dict[str, DocState] = {}  # tree item id -> row
         self.consolidado: str | None = None  # the one in progress (Seguimiento only)
         bar = ctk.CTkFrame(tab, fg_color="transparent")
         bar.pack(fill="x", pady=(4, 0))
@@ -79,6 +84,8 @@ class TrackingView:
         ctk.CTkButton(bar, text="Refrescar", width=100, command=self.refresh).pack(side="left", padx=8)
         ctk.CTkButton(bar, text="Exportar reporte", width=140, fg_color="gray40",
                       command=self.export_report).pack(side="left")
+        ctk.CTkButton(bar, text="Borrar pendientes", width=140, fg_color="#B42318", hover_color="#912018",
+                      command=self.delete_pending).pack(side="left", padx=8)
         self.summary_label = ctk.CTkLabel(bar, text="", text_color="gray")
         self.summary_label.pack(side="right")
         ctk.CTkLabel(tab, text=title, text_color="gray", anchor="w").pack(fill="x", pady=(4, 0))
@@ -110,17 +117,48 @@ class TrackingView:
             self.current_label.configure(text=consolidado or "(ninguno en curso)")
 
         self.tree.delete(*self.tree.get_children())
+        self.states = {}
         counts: dict[str, int] = {}
         for st in states:
             tag = "failed" if st.status == DocStatus.FAILED else "done" if st.status == DocStatus.DONE else ""
-            self.tree.insert("", "end", tags=(tag,), values=(
+            iid = self.tree.insert("", "end", tags=(tag,), values=(
                 st.consolidado, st.corte, st.provider_name, st.provider_id, st.oc,
                 fmt_money(st.total), status_text(st), st.de_number or "", st.cadi_id or "",
                 st.error or ""))
+            self.states[iid] = st
             label = STATUS_LABELS[st.status]
             counts[label] = counts.get(label, 0) + 1
         self.summary_label.configure(
             text=" · ".join(f"{k}: {v}" for k, v in counts.items()) or "Sin registros")
+
+    def delete_pending(self) -> None:
+        """Remove from the database the rows with nothing created: the selected ones, or
+        (without a selection) every one of the consolidado shown."""
+        title = "Borrar pendientes"
+        if self.is_busy():
+            messagebox.showwarning(title, "Hay un proceso en curso. Espere a que termine.")
+            return
+        selected = [self.states[i] for i in self.tree.selection() if i in self.states]
+        rows = [st for st in (selected or self.states.values()) if is_deletable(st)]
+        if not rows:
+            messagebox.showinfo(title, "No hay filas que se puedan borrar. Solo se borran las que no tienen "
+                                       "documento en MyE ni factura en CADI.")
+            return
+        scope = "seleccionadas" if selected else f"de {self.selected() or 'TODOS los consolidados'}"
+        listed = "\n".join(f"• OC {st.oc} · {st.consolidado} · $ {fmt_money(st.total)}" for st in rows[:15])
+        if len(rows) > 15:
+            listed += f"\n… y {len(rows) - 15} más"
+        if not messagebox.askyesno(
+                title, f"Se borrarán {len(rows)} fila(s) pendiente(s) {scope}:\n\n{listed}\n\n"
+                       "Solo se borran de la base de datos de la app (no toca MyE ni CADI). "
+                       "Antes se guarda una copia de la base.\n\n¿Borrar?", icon="warning", default="no"):
+            return
+        with StateStore(config.STATE_DB) as store:
+            backup = store.backup()
+            count = store.delete_pending([(st.oc, st.provider_id) for st in rows])
+        self.refresh()
+        self.on_deleted()
+        messagebox.showinfo(title, f"{count} fila(s) borrada(s).\nCopia de la base:\n{backup}")
 
     def export_report(self) -> None:
         consolidado = self.selected()

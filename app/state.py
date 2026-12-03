@@ -46,6 +46,13 @@ def check_transition(last_ok: DocStatus, new: DocStatus) -> None:
         raise InvalidTransition(f"{last_ok.value} -> {new.value} no permitido")
 
 
+def is_deletable(state: DocState) -> bool:
+    """Only rows with nothing created: never past PENDING, no DE, no CADI invoice, and not
+    waiting for a human to verify an unknown result ("VERIFICAR EN …")."""
+    return (state.last_ok_status == DocStatus.PENDING and not state.de_number and not state.cadi_id
+            and not (state.error or "").startswith("VERIFICAR EN"))
+
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS docs (
     oc TEXT NOT NULL,
@@ -183,6 +190,29 @@ class StateStore:
         if cur.rowcount == 0:
             raise KeyError(f"OC {oc} / {provider_id} no existe en el estado")
         return self.get(oc, provider_id)  # type: ignore[return-value]
+
+    def backup(self) -> Path:
+        """Copy of the database next to it (state.db.bak-<timestamp>), before deleting."""
+        main = next(r["file"] for r in self.conn.execute("PRAGMA database_list") if r["name"] == "main")
+        dest = Path(f"{main}.bak-{datetime.now():%Y%m%d-%H%M%S-%f}")
+        target = sqlite3.connect(str(dest))
+        try:
+            self.conn.backup(target)
+        finally:
+            target.close()
+        return dest
+
+    def delete_pending(self, keys: list[tuple[str, str]]) -> int:
+        """Delete the given (OC, provider ID) rows, only those `is_deletable` allows
+        (checked again here, on the stored row). Returns how many were deleted."""
+        deleted = 0
+        with self.conn:
+            for oc, provider_id in keys:
+                state = self.get(oc, provider_id)
+                if state and is_deletable(state):
+                    deleted += self.conn.execute(
+                        "DELETE FROM docs WHERE oc = ? AND provider_id = ?", (oc, provider_id)).rowcount
+        return deleted
 
     def consolidados(self) -> list[str]:
         """Distinct consolidado names, most recent first."""

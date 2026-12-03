@@ -67,9 +67,11 @@ class App(SettingsTabMixin, ctk.CTk):
         tabs.pack(fill="both", expand=True, padx=14, pady=(6, 14))
         self._build_new_tab(tabs.add("Nuevo consolidado"))
         self.tracking = TrackingView(tabs.add("Seguimiento"), "Solo el consolidado en curso (el último "
-                                     "validado o procesado). Los anteriores están en «Registro».", history=False)
+                                     "validado o procesado). Los anteriores están en «Registro».", history=False,
+                                     is_busy=self._is_processing, on_deleted=self._forget_loaded)
         self.history = TrackingView(tabs.add("Registro"), "Historial acumulado de todos los consolidados, "
-                                    "para revisar cortes anteriores.", history=True)
+                                    "para revisar cortes anteriores.", history=True,
+                                    is_busy=self._is_processing, on_deleted=self._forget_loaded)
         self._build_settings_tab(tabs.add("Configuración"))
         views = {"Seguimiento": self.tracking, "Registro": self.history}
         tabs.configure(command=lambda: tabs.get() in views and views[tabs.get()].refresh())
@@ -103,6 +105,19 @@ class App(SettingsTabMixin, ctk.CTk):
         self.log_box.insert("end", text + "\n")
         self.log_box.see("end")
         self.log_box.configure(state="disabled")
+
+    def _is_processing(self) -> bool:
+        return self.worker.busy.is_set() or self.stop_btn.cget("state") == "normal"
+
+    def _forget_loaded(self) -> None:
+        """Rows were deleted: the Excel must be validated again before processing."""
+        if self.last_result is None:
+            return
+        self.last_result = None
+        self.row_iids = {}
+        self.rows_tree.delete(*self.rows_tree.get_children())
+        self.process_btn.configure(state="disabled")
+        self.log_msg("Se borraron pendientes: valide el Excel de nuevo antes de procesar.")
 
     # ------------------------------------------------------------- new batch tab
     def _build_new_tab(self, tab) -> None:

@@ -97,3 +97,21 @@ def test_unregistered_row_takes_the_new_corte_registered_row_keeps_it(store):
     store.advance(ROW.oc, ROW.provider_id, DocStatus.MYE_REGISTERED, de_number="DE252300")
     again = store.ensure_pending(ROW, "2026-10-30", "CORTE 103")
     assert again.corte == "2026-10-09"
+
+
+def test_delete_pending_only_rows_with_nothing_created(store):
+    def row(oc):
+        return ROW.model_copy(update={"oc": oc})
+
+    ocs = ["4600000001", "4600000002", "4600000003", "4600000004"]
+    for oc in ocs:
+        store.ensure_pending(row(oc), "2026-10-09", "CORTE 103")
+    store.mark_failed(ocs[1], ROW.provider_id, "Posible duplicado")
+    store.mark_failed(ocs[2], ROW.provider_id, "VERIFICAR EN MYE: sin número DE")
+    store.advance(ocs[3], ROW.provider_id, DocStatus.MYE_REGISTERED, de_number="DE1")
+    backup = store.backup()
+    assert store.delete_pending([(oc, ROW.provider_id) for oc in ocs]) == 2
+    assert sorted(s.oc for s in store.list()) == ocs[2:]
+    with StateStore(backup) as copy:
+        assert len(copy.list()) == 4
+
